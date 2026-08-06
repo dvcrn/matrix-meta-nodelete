@@ -1,3 +1,11 @@
 [tasks.docker-publish]
-description = "Build and push docker image to GHCR"
+description = "Build and push Meta and Instagram Docker images to GHCR"
+depends = ["docker-publish-meta", "docker-publish-instagram"]
+
+[tasks.docker-publish-meta]
+description = "Build and push the Meta Docker image to GHCR"
 run = "docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/dvcrn/matrix-meta-nodelete:latest --push ."
+
+[tasks.docker-publish-instagram]
+description = "Build and push the Instagram Docker image to GHCR"
+run = "docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/dvcrn/matrix-instagram-nodelete:latest --push -f Dockerfile.ig ."
