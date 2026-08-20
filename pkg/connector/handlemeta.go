@@ -622,20 +622,6 @@ func (m *MetaClient) handleTypingIndicator(tk handlerParams, msg *table.LSUpdate
 	}
 }
 
-func wrapMessageDelete(portal networkid.PortalKey, uncertain bool, messageID string) *simplevent.MessageRemove {
-	return &simplevent.MessageRemove{
-		EventMeta: simplevent.EventMeta{
-			Type: bridgev2.RemoteEventMessageRemove,
-			LogContext: func(c zerolog.Context) zerolog.Context {
-				return c.Str("message_id", messageID)
-			},
-			PortalKey:         portal,
-			UncertainReceiver: uncertain,
-		},
-		TargetMessage: metaid.MakeFBMessageID(messageID),
-	}
-}
-
 func (m *MetaClient) handleDeleteMessage(tk handlerParams, msg *table.LSDeleteMessage) bridgev2.RemoteEvent {
 	zerolog.Ctx(tk.ctx).Info().Str("deleted_message_id", msg.MessageId).Msg("Intercepted message delete attempt, sending notice instead.")
 
@@ -656,7 +642,17 @@ func (m *MetaClient) handleDeleteThenInsertMessage(tk handlerParams, msg *table.
 			Msg("Got unexpected non-unsend DeleteThenInsertMessage command")
 		return nil
 	}
-	return wrapMessageDelete(tk.Portal, tk.IsUncertainReceiver(), msg.MessageId)
+	zerolog.Ctx(tk.ctx).Info().
+		Str("deleted_message_id", msg.MessageId).
+		Msg("Intercepted message unsend (delete-then-insert), sending notice instead.")
+
+	return &DeleteNoticeEvent{
+		portalKey:         tk.Portal,
+		uncertainReceiver: tk.IsUncertainReceiver(),
+		deletedMessageID:  msg.MessageId,
+		timestamp:         time.Now(),
+		m:                 m,
+	}
 }
 
 func (m *MetaClient) handleDeleteThenInsertMessageRequest(tk handlerParams, msg *table.LSDeleteThenInsertMessageRequest) bridgev2.RemoteEvent {

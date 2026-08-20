@@ -632,13 +632,36 @@ func (ic *IGClient) handleReactionDelete(ctx context.Context, portalKey networki
 	})
 }
 
+// handleMessageDelete intercepts message deletions: instead of removing the
+// bridged message, it posts a notice as a reply to it.
 func (ic *IGClient) handleMessageDelete(portalKey networkid.PortalKey, id string) bridgev2.EventHandlingResult {
-	return ic.UserLogin.QueueRemoteEvent(&simplevent.MessageRemove{
+	ts := time.Now()
+	ic.UserLogin.Log.Info().
+		Stringer("portal_key", portalKey).
+		Str("deleted_message_id", id).
+		Msg("Intercepted message delete attempt, sending notice instead.")
+
+	return ic.UserLogin.QueueRemoteEvent(&simplevent.Message[string]{
 		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventMessageRemove,
-			PortalKey: portalKey,
+			Type:        bridgev2.RemoteEventMessage,
+			PortalKey:   portalKey,
+			Timestamp:   ts,
+			StreamOrder: ts.UnixMilli(),
 		},
-		TargetMessage: metaid.MakeFBMessageID(id),
+		Data: id,
+		ID:   metaid.MakeFBMessageID(fmt.Sprintf("delete_notice_%s_%d", id, ts.UnixMilli())),
+		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, deletedID string) (*bridgev2.ConvertedMessage, error) {
+			return &bridgev2.ConvertedMessage{
+				ReplyTo: &networkid.MessageOptionalPartID{MessageID: metaid.MakeFBMessageID(deletedID)},
+				Parts: []*bridgev2.ConvertedMessagePart{{
+					Type: event.EventMessage,
+					Content: &event.MessageEventContent{
+						MsgType: event.MsgText,
+						Body:    fmt.Sprintf("🚮 Message deletion attempted (ID: %s)", deletedID),
+					},
+				}},
+			}, nil
+		},
 	})
 }
 

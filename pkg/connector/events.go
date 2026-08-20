@@ -522,7 +522,8 @@ func (evt *WAMessageEvent) GetType() bridgev2.RemoteEventType {
 		case *waConsumerApplication.ConsumerApplication_Payload_ApplicationData:
 			switch applicationContent := payload.ApplicationData.GetApplicationContent().(type) {
 			case *waConsumerApplication.ConsumerApplication_ApplicationData_Revoke:
-				return bridgev2.RemoteEventMessageRemove
+				// Intercepted: send a notice instead of removing the message.
+				return bridgev2.RemoteEventMessage
 			default:
 				log.Warn().Type("content_type", applicationContent).Msg("Unrecognized application content type")
 			}
@@ -559,7 +560,8 @@ func (evt *WAMessageEvent) GetType() bridgev2.RemoteEventType {
 	case *instamadilloAddMessage.AddMessagePayload:
 		return bridgev2.RemoteEventMessageUpsert
 	case *instamadilloDeleteMessage.DeleteMessagePayload:
-		return bridgev2.RemoteEventMessageRemove
+		// Intercepted: send a notice instead of removing the message.
+		return bridgev2.RemoteEventMessage
 	default:
 		if evt.Message == nil && evt.FBApplication.GetMetadata().GetChatEphemeralSetting() != nil {
 			return bridgev2.RemoteEventMessage
@@ -603,7 +605,38 @@ func (evt *WAMessageEvent) GetStreamOrder() int64 {
 	return evt.GetTimestamp().UnixMilli()
 }
 
+// deletedMessageID returns the ID of the message this event wants to delete, if
+// it is a revoke/delete event. Deletions are intercepted rather than applied, so
+// these get turned into notices instead of message removals.
+func (evt *WAMessageEvent) deletedMessageID() (string, bool) {
+	switch typedMsg := evt.Message.(type) {
+	case *waConsumerApplication.ConsumerApplication:
+		appData, ok := typedMsg.GetPayload().GetPayload().(*waConsumerApplication.ConsumerApplication_Payload_ApplicationData)
+		if !ok {
+			return "", false
+		}
+		revoke, ok := appData.ApplicationData.GetApplicationContent().(*waConsumerApplication.ConsumerApplication_ApplicationData_Revoke)
+		if !ok {
+			return "", false
+		}
+		return revoke.Revoke.GetKey().GetID(), true
+	case *instamadilloDeleteMessage.DeleteMessagePayload:
+		return typedMsg.GetMessageOtid(), true
+	default:
+		return "", false
+	}
+}
+
 func (evt *WAMessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
+	if deletedID, ok := evt.deletedMessageID(); ok {
+		zerolog.Ctx(ctx).Info().
+			Str("deleted_message_id", deletedID).
+			Msg("Intercepted message delete attempt, sending notice instead.")
+		// GetTargetMessage resolves the revoke key into a full message ID. It
+		// returns empty for payloads that can't be resolved, in which case the
+		// notice is sent without a reply.
+		return makeDeleteNotice(deletedID, evt.GetTargetMessage()), nil
+	}
 	cm := evt.m.Main.MsgConv.WhatsAppToMatrix(ctx, portal, evt.m.Client, evt.m.E2EEClient, evt.m.UserLogin, intent, evt.GetID(), evt.FBMessage)
 	if len(cm.Parts) == 1 {
 		evt.m.Main.AddMediaEditCache(portal, evt.GetID(), cm.Parts[0])
@@ -705,17 +738,26 @@ func (evt *DeleteNoticeEvent) GetTimestamp() time.Time {
 	return evt.timestamp
 }
 
-func (evt *DeleteNoticeEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
-	return &bridgev2.ConvertedMessage{
-		ReplyTo: &networkid.MessageOptionalPartID{MessageID: metaid.MakeFBMessageID(evt.deletedMessageID)},
+// makeDeleteNotice builds the notice that gets sent in place of actually
+// deleting a message. replyTo may be empty, in which case no reply is set.
+func makeDeleteNotice(deletedMessageID string, replyTo networkid.MessageID) *bridgev2.ConvertedMessage {
+	cm := &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgText,
-				Body:    fmt.Sprintf("🚮 Message deletion attempted (ID: %s)", evt.deletedMessageID),
+				Body:    fmt.Sprintf("🚮 Message deletion attempted (ID: %s)", deletedMessageID),
 			},
 		}},
-	}, nil
+	}
+	if replyTo != "" {
+		cm.ReplyTo = &networkid.MessageOptionalPartID{MessageID: replyTo}
+	}
+	return cm
+}
+
+func (evt *DeleteNoticeEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
+	return makeDeleteNotice(evt.deletedMessageID, metaid.MakeFBMessageID(evt.deletedMessageID)), nil
 }
 
 type FBChatResync struct {
